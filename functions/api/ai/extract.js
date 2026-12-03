@@ -8,6 +8,13 @@
  *             any other page is fetched and stripped to text
  *  → { items: [{ company, role, tab, location, hr, em, wa, li, job_url, experience, note }] }
  *
+ *  Bulk import uses the same reader with `mode: "list"`:
+ *    POST /api/ai/extract { mode: "list", text?: string, pdf?: { data } }
+ *    pdf    — base64 PDF (no data: prefix), e.g. an exported lead list
+ *  List mode keeps every company in the input — a lead list often names no
+ *  opening at all — reads up to LIST_MAX_ITEMS of them, and does not follow
+ *  links (a list is full of job URLs; fetching the first one would be wrong).
+ *
  *  Nothing is saved here. The dashboard shows the result for a one-tap save —
  *  a model reading a blurry screenshot can misspell a name or an address, and a
  *  wrong lead saved silently is one auto-apply could then email.
@@ -18,6 +25,9 @@ import { callGemini, geminiErrorResponse, hasKey, missingKeyError } from "../../
 const MAX_IMAGES = 6;
 const MAX_IMAGE_B64 = 4_000_000;          // ~3 MB of image per screenshot after base64
 const TABS = ["blr", "pune", "lko", "noida", "rem"];
+const MAX_PDF_B64 = 10_000_000;           // ~7.5 MB PDF
+const LIST_MAX_ITEMS = 300;
+const LIST_MAX_TEXT = 60_000;
 
 const SCHEMA = {
   type: "object",
@@ -66,6 +76,19 @@ First write "transcript": all visible text, verbatim. Then return every distinct
 - If the poster is a recruiter or consultancy hiring for a client, use the client's name when it is shown.
 - One opening per item; a post listing several roles at one company gives several items.
 - Skip ads, course promotions and "open to work" posts — those are not openings. If nothing is an opening, return an empty list.`;
+
+const LIST_PROMPT = `You turn a list of companies or job leads into structured rows for a job seeker's tracker.
+The input is a pasted list, a table, or a PDF: a spreadsheet export, a directory, notes, or an AI-generated lead list.
+
+First write "transcript": all text in the input, verbatim. Then return one item per company (or per opening,
+when a company lists several roles). Rules:
+- Keep EVERY company in the input, even with no role, no email or no number. Never skip a row for missing data.
+- Copy emails, phone numbers and links EXACTLY, character for character; never guess, complete or "correct" one.
+  If a value is unclear, copy what you can see and list the field in "uncertain".
+- "role" is the opening or position if one is given, otherwise empty.
+- Put the location in "city" (and "city_name" for any city outside the listed ones). Empty/other if not given.
+- "note" is one short line of anything else useful in the row (website, size, stack, source). No fluff.
+- Ignore headers, page numbers, totals and decoration — they are not companies.`;
 
 function cleanEmails(list) {
   const out = [];
@@ -120,24 +143,31 @@ export async function onRequestPost(context) {
 
   const images = (Array.isArray(body.images) ? body.images : []).slice(0, MAX_IMAGES)
     .filter((i) => i && /^image\/(png|jpe?g|webp|heic|heif)$/.test(i.mime) && typeof i.data === "string" && i.data.length <= MAX_IMAGE_B64);
-  let text = typeof body.text === "string" ? body.text.slice(0, 20_000) : "";
-  const url = typeof body.url === "string" ? body.url.trim() : "";
+  const listMode = body.mode === "list";
+  const pdf = listMode && body.pdf && typeof body.pdf.data === "string" ? body.pdf.data : "";
+  if (pdf.length > MAX_PDF_B64) return badRequest("PDF is too large — keep it under about 7 MB, or split it");
+  let text = typeof body.text === "string" ? body.text.slice(0, listMode ? LIST_MAX_TEXT : 20_000) : "";
+  const url = !listMode && typeof body.url === "string" ? body.url.trim() : "";
   // Android often shares a link inside the text rather than as `url`.
-  const linkInText = !url && (text.match(/https?:\/\/\S+/) || [])[0];
+  const linkInText = !listMode && !url && (text.match(/https?:\/\/\S+/) || [])[0];
   const link = url || linkInText || "";
   if (link) {
     const page = await readUrl(link);
     if (page) text = `${text}\n\nContent of ${link}:\n${page}`;
   }
-  if (!images.length && !text.trim()) return badRequest("send at least one screenshot, some text or a link");
+  if (!images.length && !text.trim() && !pdf) return badRequest("send at least one screenshot, some text or a link");
 
-  const parts = [{ text: PROMPT + (text.trim() ? `\n\nText provided:\n${text}` : "") }];
+  const parts = [{ text: (listMode ? LIST_PROMPT : PROMPT) + (text.trim() ? `\n\nText provided:\n${text}` : "") }];
   for (const img of images) parts.push({ inline_data: { mime_type: img.mime, data: img.data } });
+  if (pdf) parts.push({ inline_data: { mime_type: "application/pdf", data: pdf } });
 
   let out;
   try {
-    out = await callGemini(env, { parts, schema: SCHEMA, temperature: 0, timeoutMs: 90_000,
-                                  maxOutputTokens: 8192, thinkingLevel: "medium" });
+    // A list is long but plain: room for a few hundred rows plus the transcript,
+    // and low thinking, since copying a table needs accuracy rather than judgement.
+    out = await callGemini(env, listMode
+      ? { parts, schema: SCHEMA, temperature: 0, timeoutMs: 170_000, maxOutputTokens: 60_000, thinkingLevel: "low" }
+      : { parts, schema: SCHEMA, temperature: 0, timeoutMs: 90_000, maxOutputTokens: 8192, thinkingLevel: "medium" });
   } catch (err) {
     return geminiErrorResponse(err);
   }
@@ -154,7 +184,7 @@ ${text}`;
   const seenPhone = (p) => digits.includes(p.slice(-10));
   let dropped = 0;
 
-  const items = (out.json && Array.isArray(out.json.items) ? out.json.items : []).slice(0, 25).map((it) => {
+  const items = (out.json && Array.isArray(out.json.items) ? out.json.items : []).slice(0, listMode ? LIST_MAX_ITEMS : 25).map((it) => {
     const cityName = String(it.city_name || "").trim().slice(0, 60);
     // A city outside the five tabs lands in "Other" with its name, rather than
     // being forced into whatever city the form happens to have selected.

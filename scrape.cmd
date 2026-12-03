@@ -41,7 +41,7 @@ REM Every source runs. The relevance gate (right role, right level, right
 REM city) does the real filtering; --min-grade C only trims the D tail of
 REM agency reposts and stale listings. Tighten to B or A for a shorter list,
 REM or add --require-contact to see only leads you can actually reach.
-"%~dp0venv\Scripts\python.exe" -u push.py --min-grade C --prune-days 10 --max-probes 25 >> scrape.log 2>&1
+"%~dp0venv\Scripts\python.exe" -u push.py --min-grade B --require-contact --prune-days 10 --max-probes 25 >> scrape.log 2>&1
 set RC=%ERRORLEVEL%
 REM push.py reports its own handled failures; this catches a crash it could not.
 if not "%RC%"=="0" "%~dp0venv\Scripts\python.exe" -u notify.py error "Scrape run failed (exit %RC%)" "push.py stopped early - see scrape.log on the PC." >> scrape.log 2>&1

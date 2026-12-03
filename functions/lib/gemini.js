@@ -121,36 +121,47 @@ export async function callGemini(env, opts = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
 
-  let res;
+  // "High demand" 503s and the odd 500 are transient on the flash tier — they
+  // clear within seconds. Two retries with a short backoff, all inside the same
+  // overall deadline (the abort timer above), turn most of them into answers.
+  let res, bodyText;
   try {
-    res = await fetch(
-      `${API_ROOT}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = await fetch(
+          `${API_ROOT}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+          }
+        );
+      } catch (err) {
+        // An abort and a DNS failure are both "we got nothing back", but they need
+        // different words: one is our own deadline, the other is the network.
+        if (err && (err.name === "AbortError" || err.name === "TimeoutError")) {
+          throw new GeminiError(
+            `Gemini did not respond within ${Math.round(timeoutMs / 1000)}s — try again.`,
+            504,
+            { reason: "timeout", model }
+          );
+        }
+        throw new GeminiError(`could not reach Gemini: ${short(err?.message || String(err))}`, 502, {
+          reason: "network",
+          model,
+        });
       }
-    );
-  } catch (err) {
-    // An abort and a DNS failure are both "we got nothing back", but they need
-    // different words: one is our own deadline, the other is the network.
-    if (err && (err.name === "AbortError" || err.name === "TimeoutError")) {
-      throw new GeminiError(
-        `Gemini did not respond within ${Math.round(timeoutMs / 1000)}s — try again.`,
-        504,
-        { reason: "timeout", model }
-      );
+      bodyText = await readCapped(res);
+      if ((res.status === 503 || res.status === 500) && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+        continue;
+      }
+      break;
     }
-    throw new GeminiError(`could not reach Gemini: ${short(err?.message || String(err))}`, 502, {
-      reason: "network",
-      model,
-    });
   } finally {
     clearTimeout(timer);
   }
-
-  const bodyText = await readCapped(res);
 
   // Gemini reports errors as JSON, but a gateway in front of it reports them as
   // HTML. Parse defensively so a 502 from a proxy is not read as a bad request.

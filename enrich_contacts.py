@@ -34,7 +34,7 @@ import firecrawl_budget as fb
 import mx
 from auto_apply import core_tokens
 from pilot_client import Dashboard, load_creds
-from extract import is_noise_email, split_contacts
+from extract import indian_mobile, is_noise_email, normalize_phone, split_contacts
 
 DEFAULTS = {"enabled": True, "every_hours": 20, "max_companies_per_run": 6,
             "retry_after_days": 30, "priority_cities": ["lko", "noida"]}
@@ -85,9 +85,29 @@ def emails_in(text: str, domain: str) -> list:
     return sorted(out)
 
 
+WA_LINK_RE = re.compile(r"(?:wa\.me/|api\.whatsapp\.com/send\?phone=|whatsapp://send\?phone=)\+?(\d{10,13})", re.I)
+TEL_RE = re.compile(r"tel:\s*([+\d][\d\s().-]{8,16}\d)", re.I)
+
+
+def phones_in(raw: str) -> list:
+    """Indian mobile numbers from WhatsApp links and tel: links on a page.
+
+    Only explicit links count - a number buried in prose may be anyone's. Landlines
+    and toll-free numbers are dropped (indian_mobile): dead ends for WhatsApp.
+    Returned without the + so they match the leads' `wa` format.
+    """
+    out = []
+    for m in WA_LINK_RE.findall(raw or "") + TEL_RE.findall(raw or ""):
+        n = normalize_phone(m)
+        if n and indian_mobile(n):
+            digits = re.sub(r"\D", "", n)
+            out.append(digits if len(digits) == 12 else "91" + digits)
+    return sorted(set(out))
+
+
 def read_site(client: httpx.Client, domain: str, extra_urls: list) -> tuple:
-    """Fetch the site's likely pages for free. Returns (emails, text)."""
-    found, text = set(), ""
+    """Fetch the site's likely pages for free. Returns (emails, text, phones)."""
+    found, text, phones = set(), "", set()
     urls = list(dict.fromkeys(extra_urls + [f"https://{domain}/{p}" for p in PAGES]))
     for url in urls[:8]:
         try:
@@ -98,11 +118,12 @@ def read_site(client: httpx.Client, domain: str, extra_urls: list) -> tuple:
             continue
         page = r.text
         found.update(emails_in(page, domain))
+        phones.update(phones_in(page))
         text += " " + re.sub(r"<[^>]+>", " ", page)[:20000]
-        if any(re.search(r"hr|career|job|recruit|talent|hiring", e.split("@")[0]) for e in found):
-            break                             # a hiring address is what we came for
+        if phones and any(re.search(r"hr|career|job|recruit|talent|hiring", e.split("@")[0]) for e in found):
+            break                             # a hiring address and a number: done
         time.sleep(random.uniform(0.5, 1.5))
-    return sorted(found), text
+    return sorted(found), text, sorted(phones)
 
 
 def main() -> int:
@@ -138,7 +159,7 @@ def main() -> int:
 
     leads = [c for c in dash.get("/api/companies")
              if c.get("grade") in ("A", "B") and c.get("stage") == "none"
-             and not c.get("hr") and not c.get("em") and c["id"] not in tried
+             and not c.get("hr") and not c.get("em") and not c.get("wa") and c["id"] not in tried
              and "(hiring post)" not in c["n"]]
     prio = {t: i for i, t in enumerate(cfg["priority_cities"])}
     # Best leads first: grade A, then the priority cities, then score. With the
@@ -178,9 +199,9 @@ def main() -> int:
                 continue
 
             emails = set(emails_in(snippet_text, domain))
-            site_emails, text = read_site(web, domain, page_urls)
+            site_emails, text, phones = read_site(web, domain, page_urls)
             emails.update(site_emails)
-            if not emails and fb.can_spend(fb.SCRAPE_COST):
+            if not (emails or phones) and fb.can_spend(fb.SCRAPE_COST):
                 try:
                     r = fc.post(fb.SCRAPE_URL, headers={"Authorization": f"Bearer {key}"},
                                 json={"url": f"https://{domain}/contact", "formats": ["markdown"],
@@ -189,20 +210,27 @@ def main() -> int:
                     if r.status_code == 200:
                         md = (r.json().get("data") or {}).get("markdown", "")
                         emails.update(emails_in(md, domain))
+                        phones = sorted(set(phones) | set(phones_in(md)))
                         text += " " + md
                 except (httpx.HTTPError, ValueError):
                     pass
 
             emails = [e for e in emails if mx.has_mx(e.rsplit("@", 1)[-1])]
-            if not emails:
-                print(f"  {name} ({domain}): site has no email")
+            if not (emails or phones):
+                print(f"  {name} ({domain}): site has no email or WhatsApp/mobile number")
                 continue
-            hr, em = split_contacts(emails, text)
+            hr, _general = split_contacts(emails, text)
+            em = []                           # sales@/info@/support@ are not for applicants (0 replies); keep hiring inboxes and mobiles only
+            if not (hr or phones):
+                print(f"  {name} ({domain}): only generic inboxes ({', '.join(emails)}) - not saved")
+                continue
             found_n += 1
-            results.append({"company": name, "hr": hr, "em": em})
-            print(f"  {name} ({domain}): hr={hr} em={em}")
+            results.append({"company": name, "hr": hr, "em": em, "wa": phones})
+            print(f"  {name} ({domain}): hr={hr} em={em} wa={phones}")
             if not args.dry_run:
                 body = {"hr": hr, "em": em}
+                if phones:
+                    body["wa"] = phones
                 if hr:
                     body["section"] = FIRST_TIER.get(c["tab"], "s1")
                 try:
@@ -212,7 +240,7 @@ def main() -> int:
 
     if results and not args.dry_run:
         dash.notify("scrape", f"Found emails for {len(results)} compan{'y' if len(results) == 1 else 'ies'}",
-                    "\n".join(f"• {r['company']}: {', '.join(r['hr'] or r['em'])}" for r in results[:10]))
+                    "\n".join(f"• {r['company']}: {', '.join(r['hr'] or r['em'] or r['wa'])}" for r in results[:10]))
     if not args.dry_run:
         state["tried"] = tried
         state["last_found"] = results[-20:]

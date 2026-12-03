@@ -59,7 +59,7 @@ const PROJECT = TARGET.project;
 const SITE = TARGET.site;
 
 // Only these ship. Everything else in the project is tooling or secrets.
-const ASSETS = ["index.html", "sample-import.csv", "IMPORT-FORMAT.md", "README.md", "DOCS.md",
+const ASSETS = ["index.html", "sample-import.csv", "sample-leads.csv", "IMPORT-FORMAT.md", "README.md", "DOCS.md",
                 "manifest.webmanifest", "sw.js", "offline.html"];
 const DIRS = ["functions", "icons"];
 

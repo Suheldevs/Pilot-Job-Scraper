@@ -35,7 +35,9 @@ export async function onRequestPost(context) {
 
   const now = Date.now();
   const statements = [];
-  let companiesAdded = 0;
+  let companiesAdded = 0;      // rows actually inserted — a name already on the board is not "added"
+  let skipped = 0;             // no name, or a city that is not one of the tabs
+  const companyStmts = new Set();
   let progressMerged = 0;
 
   const pushCompany = (c, tab, section) => {
@@ -44,8 +46,8 @@ export async function onRequestPost(context) {
     const wa = Array.isArray(c.wa) ? c.wa : [];
     const jobUrl = c.job_url || (c.job && c.job.u) || "";
     const jobTitle = c.job_title || (c.job && c.job.t) || "";
-    const name = c.n || c.name;
-    if (!name || !tab) return;
+    const name = String(c.n || c.name || "").trim();
+    if (!name || !VALID_TABS.includes(tab)) { skipped++; return; }
     const id = companyId(tab, name);
 
     // `note` is still written to `companies` even though 011 left that column
@@ -53,8 +55,8 @@ export async function onRequestPost(context) {
     // export files keep importing, and this is the write it was kept for. The
     // copy the board actually renders is the `progress.lead_note` one below.
     statements.push(env.DB.prepare(`
-      INSERT INTO companies (id, tab, section, name, li, hr, em, wa, land, note, job_url, job_title, source, scraped_from, created_at, profile_id)
-      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+      INSERT INTO companies (id, tab, section, name, li, hr, em, wa, land, note, job_url, job_title, source, scraped_from, created_at, profile_id, city)
+      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
       ON CONFLICT(id) DO NOTHING
     `).bind(
       id, tab, section || defaultSection(tab, { hr, wa, job: jobUrl }), name, c.li || "",
@@ -64,8 +66,11 @@ export async function onRequestPost(context) {
       // Stamped for the same reason as the manual add: GET /api/companies
       // filters on ownership, so a lead imported into profile 2 has to be
       // owned by profile 2 to show up there.
-      pid
+      pid,
+      // The typed city name, only meaningful for tab "oth" (migration 013).
+      tab === "oth" ? String(c.city || "").trim().slice(0, 60) : ""
     ));
+    companyStmts.add(statements.length - 1);
     // The file's `note` is the LEAD note, so this row is where it has to land.
     // Restoring it into `companies.note` alone — all this statement's seed did
     // before — put the text in a column no reader has looked at since 011, so a
@@ -85,7 +90,6 @@ export async function onRequestPost(context) {
       ON CONFLICT(profile_id, company_id) DO UPDATE SET lead_note = excluded.lead_note
         WHERE excluded.lead_note <> ''
     `).bind(pid, id, now, typeof c.note === "string" ? c.note : ""));
-    companiesAdded++;
 
     if (c.stage && VALID_STAGES.includes(c.stage) && c.stage !== "none") {
       statements.push(progressUpsert(env, pid, id, c.stage, c.stage_note || "", c.stage_at || now));
@@ -161,10 +165,13 @@ export async function onRequestPost(context) {
   }
 
   for (let i = 0; i < statements.length; i += 80) {
-    await env.DB.batch(statements.slice(i, i + 80));
+    const results = await env.DB.batch(statements.slice(i, i + 80));
+    results.forEach((r, j) => {
+      if (companyStmts.has(i + j) && r && r.meta && r.meta.changes > 0) companiesAdded++;
+    });
   }
 
-  return json({ profile_id: pid, companies_added: companiesAdded, progress_merged: progressMerged });
+  return json({ profile_id: pid, companies_added: companiesAdded, skipped, progress_merged: progressMerged });
 }
 
 /** Newest-wins: only overwrite if the incoming timestamp is at least as new.

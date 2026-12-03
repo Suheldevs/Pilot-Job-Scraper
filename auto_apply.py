@@ -79,11 +79,11 @@ HEADS_UP_SECONDS = 120          # pause between the heads-up push and the first 
 DEFAULTS = {
     "enabled": False,
     "test_mode": True,
-    "grades": "ABC",
+    "grades": "AB",
     "daily_limit": 50,          # old setting, superseded by daily_target
     "daily_target": 20,         # emails a day, automatic + sent by hand; the sender tops up to this
-    "directory_fill": True,     # when the pipeline cannot reach the target, email Directory companies
-    "followup_enabled": True,
+    "directory_fill": False,    # when the pipeline cannot reach the target, email Directory companies
+    "followup_enabled": False,
     "followup_days": 3,
     "window_start": 10,
     "window_end": 16,
@@ -98,6 +98,19 @@ DEFAULTS = {
                       "I'd be glad to share anything else that helps — portfolio, references or a quick "
                       "call.\n\nThanks,\n{name}"),
 }
+
+def load_cfg(dash) -> dict:
+    """Dashboard settings over DEFAULTS, then the owner's standing rules on top.
+
+    Enforced here so a stale dashboard setting cannot undo them (owner, 2026-12-03):
+    no follow-up emails, no cold Directory top-up, grade A/B leads only.
+    """
+    cfg = {**DEFAULTS, **(dash.setting("auto_apply") or {})}
+    cfg["followup_enabled"] = False
+    cfg["directory_fill"] = False
+    cfg["grades"] = "".join(g for g in str(cfg.get("grades", "AB")) if g in "AB") or "AB"
+    return cfg
+
 
 # Tokens whose whole line is dropped when they resolve to nothing, so an unset
 # notice period does not leave "Notice period: ." in an email.
@@ -331,7 +344,7 @@ def main() -> int:
 
     creds = load_creds()
     dash = Dashboard.from_creds(creds)
-    cfg = {**DEFAULTS, **(dash.setting("auto_apply") or {})}
+    cfg = load_cfg(dash)
     state = load_state()
     now = dt.datetime.now()
     today = now.strftime("%Y-%m-%d")
@@ -510,7 +523,7 @@ def main() -> int:
                         + "\nTurn auto-apply off in the dashboard to cancel.", "/")
             log(f"heads-up sent for {len(lines)} email(s); waiting {HEADS_UP_SECONDS}s")
             time.sleep(HEADS_UP_SECONDS)
-            cfg = {**DEFAULTS, **(dash.setting("auto_apply") or {})}
+            cfg = load_cfg(dash)
             if not cfg["enabled"]:
                 report("cancelled — auto-apply was switched off during the heads-up wait")
                 dash.notify("applied", "Auto-apply cancelled", "Switched off during the 2-minute wait; nothing sent.", "/")
@@ -616,6 +629,20 @@ def main() -> int:
         pace()
         return True
 
+    def clean_job(job):
+        """A Directory job title is research text, not a subject line: drop the
+        "(2+ yrs; PHP, MySQL…)" / ", 2-3 years" / ", Not stated" detail, and fall back
+        to the profile's own headline for a lead/manager, "5+ years" or still-long title."""
+        job = (job or "").strip()
+        m = EXPERIENCE_RE.search(job)
+        too_senior = m and me["exp_max"] is not None and float(m.group(1)) > me["exp_max"]
+        job = re.sub(r"\s*\([^)]*\)", "", job)
+        job = re.sub(r",\s*(not (stated|specified).*|\d+\s*[-–+]\s*\d*\s*(years?|yrs?).*)$", "", job, flags=re.I).strip(" ,-")
+        if (not job or too_senior or len(job) > 60
+                or re.search(r"\b(lead|senior|sr\.?|manager|architect|principal|head|director)\b", job, re.I)):
+            return me["role"]
+        return job
+
     # ---- scheduled ------------------------------------------------------------
     # "Scheduled" in Pipeline or Directory jumps the queue, oldest scheduling
     # first. You chose these by hand, so the grade, job-title and experience
@@ -631,7 +658,7 @@ def main() -> int:
         if d.get("status") == "scheduled":
             ems = sorted(d.get("emails") or [], key=lambda e: e.get("t") != "hr")
             scheduled.append((d.get("status_at") or 0, "dir:" + d["id"], d["name"],
-                              (ems[0]["e"] if ems else "").strip(), (d.get("job_title") or "").strip(), None, d))
+                              (ems[0]["e"] if ems else "").strip(), clean_job(d.get("job_title")), None, d))
     scheduled.sort(key=lambda x: x[0])
     sched_sent, sched_skipped = 0, {}
     for _, key, name, to, job, lead, entry in scheduled:
@@ -783,13 +810,7 @@ def main() -> int:
                    else "")
             if why:
                 continue
-            job = (d.get("job_title") or "").strip()
-            # A Directory posting for a lead/manager role or "5+ years" is not the role
-            # being applied for; use the profile's own headline instead.
-            m = EXPERIENCE_RE.search(job)
-            if (not job or len(job) > 60 or re.search(r"\b(lead|senior|sr\.?|manager|architect|principal|head|director)\b", job, re.I)
-                    or (m and me["exp_max"] is not None and float(m.group(1)) > me["exp_max"])):
-                job = me["role"]
+            job = clean_job(d.get("job_title"))
             if not apply_to(key, name, to, job, entry=d):
                 break
             dir_sent += 1

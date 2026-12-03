@@ -34,16 +34,49 @@ def config() -> dict:
         return {}
 
 
-def api_key() -> str:
-    key = os.environ.get("FIRECRAWL_API_KEY", "")
-    if key:
-        return key
+def _keys() -> list:
+    """FIRECRAWL_API_KEY first, then FIRECRAWL_API_KEY_<NAME> backups in name order."""
+    found = {}
+    for k, v in os.environ.items():
+        if v and (k == "FIRECRAWL_API_KEY" or k.startswith("FIRECRAWL_API_KEY_")):
+            found[k] = v.strip()
     creds = HERE / ".push-credentials"
     if creds.exists():
         for line in creds.read_text(encoding="utf-8").splitlines():
-            if line.startswith("FIRECRAWL_API_KEY="):
-                return line.split("=", 1)[1].strip()
-    return ""
+            k, _, v = line.partition("=")
+            if v.strip() and (k == "FIRECRAWL_API_KEY" or k.startswith("FIRECRAWL_API_KEY_")):
+                found.setdefault(k, v.strip())
+    return [found[k] for k in sorted(found, key=lambda k: (k != "FIRECRAWL_API_KEY", k))]
+
+
+_chosen = None
+
+
+def api_key() -> str:
+    """The first key that still has credits; a backup takes over when the main one runs out.
+
+    The balance check is free. If it cannot be read (network, odd response) the key is
+    used as-is rather than skipped, so a hiccup never silently disables Firecrawl.
+    """
+    global _chosen
+    if _chosen is not None:
+        return _chosen
+    keys = _keys()
+    for key in keys:
+        try:
+            import httpx
+            r = httpx.get("https://api.firecrawl.dev/v2/team/credit-usage",
+                          headers={"Authorization": f"Bearer {key}"}, timeout=15)
+            if r.status_code in (401, 402, 403):
+                continue                      # expired / out of credits
+            if r.status_code == 200 and int(r.json()["data"]["remainingCredits"]) <= 0:
+                continue
+        except Exception:
+            pass
+        _chosen = key
+        return key
+    _chosen = keys[0] if keys else ""
+    return _chosen
 
 
 def _load() -> dict:

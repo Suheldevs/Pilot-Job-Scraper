@@ -11,9 +11,11 @@
  *  written with, and `needsRehash` says which ones to upgrade on next login.
  */
 
-/** OWASP's floor for PBKDF2-HMAC-SHA256. Raise freely: see the note above on
- *  why old hashes survive it. */
-const ITERATIONS = 600000;
+/** Cloudflare Workers' hard cap for PBKDF2 in crypto.subtle: anything above
+ *  100000 throws NotSupportedError, which verifyPassword swallows into
+ *  "wrong password" and hashPassword surfaces as a 500. 600000 (OWASP's figure)
+ *  therefore cannot work on this platform. Do not raise this above 100000. */
+const ITERATIONS = 100000;
 const SALT_BYTES = 16;
 const KEY_BITS = 256;
 

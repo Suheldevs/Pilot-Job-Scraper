@@ -1080,11 +1080,11 @@ const VIEWS = [
   ["overview",  "Overview",  "▦"],
   ["pipeline",  "Pipeline",  "☰"],
   ["directory", "Directory", "☎"],
-  ["analytics", "Analytics", "◔"],
+  ["data",      "Import & export", "⇅"],
   ["message",   "Message",   "✎"],
   ["events",    "Events",    "⚡"],
+  ["analytics", "Analytics", "◔"],
   ["profile",   "Profile",   "◈"],
-  ["data",      "Data",      "⇅"],
   ["settings",  "Settings",  "⚙"],
 ];
 /* Line icons for the phone tab bar (Lucide shapes, ISC licence). The desktop
@@ -2055,6 +2055,14 @@ function viewAdd(host){
   back.addEventListener("click", () => { VIEW = "pipeline"; render(); });
   s.append(back);
 
+  const bulk = document.createElement("p");
+  bulk.className = "hint";
+  bulk.innerHTML = `Have a whole list — CSV, Excel, PDF or text? <a href="#" id="go-bulk">Bulk import it →</a>`;
+  s.append(bulk);
+  setTimeout(() => $("go-bulk")?.addEventListener("click", (e) => {
+    e.preventDefault(); VIEW = "data"; localStorage.setItem("jo:view", VIEW); render();
+  }));
+
   s.append(extractCard());
 
   const p = panel("Company details");
@@ -2878,28 +2886,7 @@ function viewData(host){
   moved.innerHTML = `Auto-apply and scraper controls moved to <a href="#" id="go-settings">Settings</a>.`;
   s.append(moved);
 
-  const imp = panel("Import", "CSV or JSON");
-  imp.body.innerHTML = `
-    <div class="row">
-      <button class="btn primary" id="imp-pick">Choose file…</button>
-      <a class="btn" href="/sample-import.csv" download>↓ Sample CSV</a>
-      <a class="btn ghost" href="/IMPORT-FORMAT.md" target="_blank" rel="noopener">Format reference</a>
-      <input type="file" id="imp-file" accept=".csv,.json,text/csv,application/json" hidden>
-    </div>
-    <p class="hint" id="imp-status" class="mt3"></p>
-    <div class="seclabel"><h3>CSV columns</h3><span class="ln"></span></div>
-    <div class="scrollx"><table>
-      <thead><tr><th>Column</th><th>Required</th><th>Notes</th></tr></thead><tbody>
-        <tr><td class="strong">name</td><td>yes</td><td>Company name — also its identity</td></tr>
-        <tr><td class="strong">tab</td><td>yes</td><td>${TABS.map(t => `<code>${t[0]}</code>`).join(" ")}</td></tr>
-        <tr><td class="strong">section</td><td>no</td><td>Contact tier — auto-assigned if blank</td></tr>
-        <tr><td class="strong">hr em wa</td><td>no</td><td>Multiple values separated by <code>;</code></td></tr>
-        <tr><td class="strong">li</td><td>no</td><td>LinkedIn handle or full URL</td></tr>
-        <tr><td class="strong">land note</td><td>no</td><td>Free text</td></tr>
-        <tr><td class="strong">job_url job_title</td><td>no</td><td>A live opening</td></tr>
-        <tr><td class="strong">stage</td><td>no</td><td>${STAGES.map(st => `<code>${st[0]}</code>`).join(" ")}</td></tr>
-      </tbody></table></div>`;
-  s.append(imp.card);
+  s.append(bulkImportCard());
 
   const exp = panel("Export");
   exp.body.innerHTML = `
@@ -2973,43 +2960,89 @@ python push.py</div>
     }catch(e){ $("pr-status").textContent = "Prune failed: " + e.message; }
   });
 
-  $("imp-pick").addEventListener("click", () => $("imp-file").click());
-  $("imp-file").addEventListener("change", async (e) => {
-    const file = e.target.files && e.target.files[0];
-    if(!file) return;
-    $("imp-status").textContent = "Reading "+file.name+"…";
-    try{
-      const text = await file.text();
-      const payload = file.name.toLowerCase().endsWith(".csv")
-        ? { companies: parseCsv(text) }
-        : JSON.parse(text);
-      const res = await api("/api/import", { method:"POST", body: JSON.stringify(payload) });
-      $("imp-status").textContent =
-        `Added ${res.companies_added} companies, merged ${res.progress_merged} progress records.`;
-      toast("Imported "+res.companies_added+" companies");
-      await loadAll();
-      renderNav();
-    }catch(err){
-      $("imp-status").textContent = "Import failed: "+err.message;
-      toast("Import failed");
-    }
-    e.target.value = "";
-  });
 }
 
-/** Minimal RFC-4180-ish CSV parser — handles quoted fields and embedded commas. */
-function parseCsv(text){
+/* ---------------------------------------------------------- bulk import --- */
+/* One box for any lead list: CSV, Excel, PDF, a JSON backup, or pasted text.
+   Spreadsheets are read here in the browser with forgiving column names
+   ("Company", "HR Email", "Location"…); PDFs and free text go to the AI reader
+   in list mode. Nothing is saved until the preview table is checked and the
+   Import button pressed — then /api/import adds the rows (it never overwrites),
+   and the next scrape run grades them so auto-apply can send the A/B ones. */
+
+const XLSX_SRC = "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js";
+let BI_ITEMS = [];
+
+/* Header aliases, matched after lower-casing and squeezing out spaces/punctuation. */
+const BI_COLS = {
+  name:  ["name","company","companyname","company_name","organisation","organization","employer","firm","business","client"],
+  city:  ["tab","city","location","place","region","office","officelocation","joblocation","area","state"],
+  hr:    ["hr","hremail","hremails","hrmail","careersemail","careeremail","recruiteremail","hiringemail","jobsemail","recruitmentemail"],
+  em:    ["em","email","emails","emailid","emailaddress","mail","contactemail","generalemail","companyemail","otheremail"],
+  wa:    ["wa","whatsapp","whatsappnumber","phone","phones","phonenumber","mobile","mobilenumber","contactnumber","number","contact","contactno","phoneno","mobileno","tel","telephone"],
+  li:    ["li","linkedin","linkedinurl","linkedinhandle","linkedinpage","companylinkedin"],
+  role:  ["jobtitle","job_title","role","position","title","opening","designation","jobrole","post","vacancy"],
+  url:   ["joburl","job_url","joblink","applylink","applyurl","link","url","careerspage","careerpage","careersurl"],
+  site:  ["website","site","web","companywebsite","domain","homepage"],
+  note:  ["note","notes","remarks","remark","comment","comments","description","about","details","info"],
+  stage: ["stage","status"],
+  section: ["section"],
+  land:  ["land","landline"],
+};
+const BI_HIRING = /(?<![a-z])(careers?|hr|jobs?|recruit\w*|talent\w*|hiring|hire|resumes?|cv|apply|people)(?![a-z])/i;
+
+function biKey(h){ return String(h || "").toLowerCase().replace(/[^a-z0-9_]/g, ""); }
+
+/** Free-text location → one of the tabs. NCR goes to Noida; any other named
+ *  city goes to "Other" with its name kept; nothing at all → "" (use default). */
+function biCity(raw){
+  const t = String(raw || "").trim();
+  const s = t.toLowerCase();
+  if(!s) return { tab: "", city: "" };
+  if(TABS.some(([k]) => k === s)) return { tab: s, city: "" };
+  if(/remote|work from home|\bwfh\b|anywhere/.test(s)) return { tab: "rem", city: "" };
+  if(/bangalore|bengaluru|\bblr\b/.test(s)) return { tab: "blr", city: "" };
+  if(/\bpune\b/.test(s)) return { tab: "pune", city: "" };
+  if(/lucknow|\blko\b/.test(s)) return { tab: "lko", city: "" };
+  if(/noida|delhi|\bncr\b|gurgaon|gurugram|ghaziabad|faridabad/.test(s)) return { tab: "noida", city: "" };
+  if(/^other$/.test(s)) return { tab: "oth", city: "" };
+  return { tab: "oth", city: t.split(/[,(/|-]/)[0].trim().slice(0, 60) };
+}
+
+function biEmails(v){
+  const out = [];
+  for(const m of String(v || "").matchAll(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g)){
+    const e = m[0].toLowerCase().replace(/\.+$/, "");
+    if(!out.includes(e)) out.push(e);
+  }
+  return out;
+}
+
+function biPhones(v){
+  const out = [];
+  for(const part of String(v || "").split(/[,;/\n|]+/)){
+    let d = part.replace(/\D/g, "");
+    if(d.length === 11 && d.startsWith("0")) d = d.slice(1);
+    if(d.length === 10 && /^[6-9]/.test(d)) d = "91" + d;
+    if(d.length >= 11 && d.length <= 15 && !out.includes(d)) out.push(d);
+  }
+  return out;
+}
+
+/** Comma, semicolon or tab separated text → rows of cells. The delimiter is the
+ *  one the header line uses most; quoted fields may hold delimiters and newlines. */
+function biParseDelimited(text){
+  const first = text.split(/\r?\n/, 1)[0];
+  const delim = ["\t", ",", ";"].map(d => [d, first.split(d).length]).sort((a, b) => b[1] - a[1])[0][0];
   const rows = [];
-  let row = [], field = "", inQuotes = false;
+  let row = [], field = "", q = false;
   for(let i = 0; i < text.length; i++){
     const ch = text[i];
-    if(inQuotes){
-      if(ch === '"'){
-        if(text[i+1] === '"'){ field += '"'; i++; }
-        else inQuotes = false;
-      } else field += ch;
-    } else if(ch === '"'){ inQuotes = true; }
-    else if(ch === ","){ row.push(field); field = ""; }
+    if(q){
+      if(ch === '"'){ if(text[i+1] === '"'){ field += '"'; i++; } else q = false; }
+      else field += ch;
+    } else if(ch === '"' && field === "") q = true;
+    else if(ch === delim){ row.push(field); field = ""; }
     else if(ch === "\n" || ch === "\r"){
       if(ch === "\r" && text[i+1] === "\n") i++;
       row.push(field); field = "";
@@ -3019,34 +3052,250 @@ function parseCsv(text){
   }
   row.push(field);
   if(row.some(v => v.trim() !== "")) rows.push(row);
+  return rows;
+}
 
-  if(!rows.length) throw new Error("empty file");
-  const head = rows[0].map(h => h.trim().toLowerCase());
-  const need = ["name","tab"];
-  for(const n of need) if(!head.includes(n)) throw new Error(`CSV is missing a "${n}" column`);
-
-  const multi = (v) => String(v || "").split(";").map(s => s.trim()).filter(Boolean);
-  return rows.slice(1).map(cells => {
-    const g = (col) => {
-      const i = head.indexOf(col);
-      return i === -1 ? "" : String(cells[i] ?? "").trim();
-    };
+/** Rows of cells (first row = headers) → preview items. Returns the columns it
+ *  could not place too, so the user can see what was ignored. */
+function biFromRows(rows){
+  if(rows.length < 2) throw new Error("the file has no rows under its header");
+  const head = rows[0].map(biKey);
+  const col = {};
+  const used = new Set();
+  for(const [field, names] of Object.entries(BI_COLS)){
+    const i = head.findIndex((h, j) => !used.has(j) && names.includes(h));
+    if(i !== -1){ col[field] = i; used.add(i); }
+  }
+  if(col.name === undefined) throw new Error(`no company column found — name one "Company" (columns seen: ${rows[0].join(", ")})`);
+  const ignored = rows[0].filter((h, j) => !used.has(j) && String(h).trim());
+  const items = rows.slice(1).map(cells => {
+    const g = (f) => col[f] === undefined ? "" : String(cells[col[f]] ?? "").trim();
+    const emails = [...biEmails(g("hr")), ...biEmails(g("em"))];
+    // Any email column is split by what the address looks like: a careers@ in
+    // a general "Email" column is still a hiring inbox.
+    const hr = emails.filter(e => BI_HIRING.test(e.split("@")[0]));
+    const em = emails.filter(e => !hr.includes(e));
+    const { tab, city } = biCity(g("city"));
+    const url = g("url");
     return {
-      n: g("name"),
-      tab: g("tab").toLowerCase(),
-      section: g("section") || undefined,
-      hr: multi(g("hr")),
-      em: multi(g("em")),
-      wa: multi(g("wa")).map(w => w.replace(/\D/g,"")).filter(Boolean),
-      li: g("li"),
-      land: g("land"),
-      note: g("note"),
-      job_url: g("job_url"),
-      job_title: g("job_title"),
-      stage: g("stage") || "none",
-      source: "import",
+      company: g("name"), role: g("role"), tab, city,
+      hr, em, wa: biPhones(g("wa")), li: g("li"),
+      job_url: /^https?:\/\//i.test(url) ? url : "",
+      note: [g("note"), g("site") && "Website: " + g("site")].filter(Boolean).join(" · "),
+      stage: STAGES.some(([k]) => k === g("stage").toLowerCase()) ? g("stage").toLowerCase() : "none",
+      section: g("section"), land: g("land"),
     };
-  }).filter(c => c.n && c.tab);
+  }).filter(it => it.company);
+  return { items, ignored };
+}
+
+/** Does pasted text look like a table with a company column? Then it is parsed
+ *  here, exactly; anything else is prose and goes to the AI. */
+function biLooksTabular(text){
+  const rows = biParseDelimited(text);
+  if(rows.length < 2 || rows[0].length < 2) return null;
+  return rows[0].map(biKey).some(h => BI_COLS.name.includes(h)) ? rows : null;
+}
+
+function biLoadXlsx(){
+  if(window.XLSX) return Promise.resolve(window.XLSX);
+  return new Promise((ok, bad) => {
+    const s = document.createElement("script");
+    s.src = XLSX_SRC;
+    s.onload = () => window.XLSX ? ok(window.XLSX) : bad(new Error("Excel reader did not load"));
+    s.onerror = () => bad(new Error("couldn't load the Excel reader — check your connection, or save the sheet as CSV"));
+    document.head.append(s);
+  });
+}
+
+async function biAi(body){
+  const r = await api("/api/ai/extract", { method: "POST", body: JSON.stringify({ mode: "list", ...body }) });
+  const items = (r.items || []).map(it => ({
+    company: it.company || "", role: it.role || "", tab: it.tab || "", city: it.city || "",
+    hr: it.hr || [], em: it.em || [], wa: it.wa || [], li: it.li || "", job_url: it.job_url || "",
+    note: [it.experience, it.location, it.note].filter(Boolean).join(" · "),
+    stage: "none", unsure: (it.uncertain || []).length > 0,
+  })).filter(it => it.company);
+  return { items, dropped: r.dropped || 0 };
+}
+
+/** Lower-case name with legal suffixes and punctuation gone — enough to spot a
+ *  company already on the board under a slightly different spelling. */
+function biNorm(n){
+  return String(n || "").toLowerCase().replace(/&/g, " and ")
+    .replace(/\b(private|pvt|limited|ltd|llp|llc|inc|corp|corporation|company|co)\b\.?/g, " ")
+    .replace(/[^a-z0-9]/g, "");
+}
+
+function bulkImportCard(){
+  const p = panel("Bulk import", "CSV · Excel · PDF · text");
+  p.body.innerHTML = `
+    <p class="hint mb3">Drop in any lead list — a spreadsheet, a PDF, or a list pasted from anywhere (an AI chat included).
+      You check every row before anything is saved. Imports only add: a company already here is left untouched.
+      Imported leads are graded on the next scrape run, and auto-apply emails the A/B ones that have an HR email.</p>
+    <div class="row">
+      <button class="btn primary" id="bi-pick">Choose file…</button>
+      <a class="btn" href="/sample-leads.csv" download>↓ Example file</a>
+      <a class="btn ghost" href="/IMPORT-FORMAT.md" target="_blank" rel="noopener">Format reference</a>
+      <input type="file" id="bi-file" accept=".csv,.tsv,.txt,.xlsx,.xls,.pdf,.json,text/csv,application/pdf,application/json" hidden>
+    </div>
+    <textarea class="f mt3" id="bi-text" rows="4" style="min-height:96px"
+      placeholder="…or paste a list here: a copied table, or plain lines like &quot;Acme Labs, Noida, careers@acme.in, 9876543210&quot;"></textarea>
+    <div class="row mt3">
+      <button class="btn" id="bi-read">Read pasted list</button>
+      <label class="lb m0">City when not given</label>
+      <select class="f" id="bi-city" style="width:auto">
+        ${TABS.map(([k, l]) => `<option value="${k}"${k === "noida" ? " selected" : ""}>${esc(l)}</option>`).join("")}
+      </select>
+    </div>
+    <p class="hint mt3" id="bi-status"></p>
+    <div id="bi-preview"></div>`;
+
+  setTimeout(() => {
+    $("bi-pick").addEventListener("click", () => $("bi-file").click());
+    $("bi-file").addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = "";
+      if(file) await biRun(() => biReadFile(file), file.name);
+    });
+    $("bi-read").addEventListener("click", async () => {
+      const text = $("bi-text").value.trim();
+      if(!text){ toast("Paste a list first"); return; }
+      await biRun(() => biReadText(text), "pasted list");
+    });
+  });
+  return p.card;
+}
+
+async function biReadFile(file){
+  const name = file.name.toLowerCase();
+  if(name.endsWith(".json")){
+    // A JSON backup restores as before, straight in (it carries stages and notes).
+    const payload = JSON.parse(await file.text());
+    const res = await api("/api/import", { method: "POST", body: JSON.stringify(payload) });
+    await loadAll(); renderNav();
+    return { restored: res };
+  }
+  if(name.endsWith(".xlsx") || name.endsWith(".xls")){
+    const X = await biLoadXlsx();
+    const wb = X.read(await file.arrayBuffer(), { type: "array" });
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    const rows = X.utils.sheet_to_json(ws, { header: 1, raw: false, defval: "" })
+      .filter(r => r.some(v => String(v).trim() !== ""));
+    return { ...biFromRows(rows), via: "sheet “" + wb.SheetNames[0] + "”" };
+  }
+  if(name.endsWith(".pdf")){
+    if(file.size > 7_000_000) throw new Error("PDF is over 7 MB — split it, or export the list as CSV/Excel");
+    $("bi-status").textContent = "AI is reading the PDF… a long list can take a minute or two";
+    return { ...(await biAi({ pdf: { data: await blobToB64(file) } })), via: "AI (PDF)" };
+  }
+  return biReadText(await file.text());
+}
+
+async function biReadText(text){
+  const rows = biLooksTabular(text);
+  if(rows) return { ...biFromRows(rows), via: "table" };
+  $("bi-status").textContent = "AI is reading the list… this takes 10–60 seconds";
+  return { ...(await biAi({ text })), via: "AI" };
+}
+
+async function biRun(read, label){
+  $("bi-status").textContent = "Reading " + label + "…";
+  $("bi-preview").innerHTML = "";
+  ["bi-pick", "bi-read"].forEach(id => $(id).disabled = true);
+  try{
+    const r = await read();
+    if(r.restored){
+      $("bi-status").textContent = `Backup restored: ${r.restored.companies_added} companies added, ${r.restored.progress_merged} progress records merged.`;
+      toast("Backup restored");
+      return;
+    }
+    const known = new Set(COMPANIES.map(c => biNorm(c.n)));
+    const seen = new Set();
+    const def = $("bi-city").value;
+    BI_ITEMS = r.items.map(it => {
+      const k = biNorm(it.company);
+      const dup = known.has(k) ? "already in pipeline" : seen.has(k) ? "repeated in this list" : "";
+      seen.add(k);
+      return { ...it, tab: it.tab || def, dup, on: !dup };
+    });
+    $("bi-status").textContent = !BI_ITEMS.length ? "No companies found in it."
+      : `Found ${BI_ITEMS.length} ${BI_ITEMS.length === 1 ? "company" : "companies"} (read by ${r.via}).` +
+        (r.ignored && r.ignored.length ? ` Columns not used: ${r.ignored.join(", ")}.` : "") +
+        (r.dropped ? ` ${r.dropped} email/number left out — the AI produced it but it isn't in the file.` : "");
+    biPaint();
+  }catch(e){
+    $("bi-status").textContent = "Couldn't read it: " + e.message;
+  }finally{
+    ["bi-pick", "bi-read"].forEach(id => $(id).disabled = false);
+  }
+}
+
+function biPaint(){
+  const host = $("bi-preview");
+  if(!BI_ITEMS.length){ host.innerHTML = ""; return; }
+  const n = BI_ITEMS.filter(i => i.on).length;
+  const reach = BI_ITEMS.filter(i => i.on && (i.hr.length || i.wa.length)).length;
+  host.innerHTML = `
+    <div class="row mt3">
+      <button class="btn primary" id="bi-go"${n ? "" : " disabled"}>Import ${n} selected</button>
+      <span class="hint">${reach} of them have an HR email or WhatsApp number</span>
+      <button class="btn sm ghost" id="bi-all">Select all</button>
+      <button class="btn sm ghost" id="bi-none">Select none</button>
+    </div>
+    <div class="scrollx mt3"><table>
+      <thead><tr><th></th><th>Company</th><th>City</th><th>Role</th><th>Contacts</th><th>Check</th></tr></thead>
+      <tbody>${BI_ITEMS.map((it, i) => `
+        <tr>
+          <td><input type="checkbox" data-on="${i}"${it.on ? " checked" : ""}></td>
+          <td class="strong">${esc(it.company)}</td>
+          <td><select class="f" data-tab="${i}" style="width:auto;padding:4px 8px">
+            ${TABS.map(([k, l]) => `<option value="${k}"${k === it.tab ? " selected" : ""}>${esc(k === "oth" && it.city ? it.city : l)}</option>`).join("")}
+          </select></td>
+          <td>${esc(it.role || "—")}</td>
+          <td>${[...it.hr.map(e => "✉ " + e), ...it.em.map(e => "✉ " + e), ...it.wa.map(w => "WA " + pretty(w))].map(esc).join("<br>")
+               || '<span class="hint">none</span>'}</td>
+          <td class="hint">${esc([it.dup, !it.hr.length && !it.wa.length ? "no HR email / WhatsApp" : "",
+                                  it.unsure ? "AI unsure of a field" : ""].filter(Boolean).join(" · ") || "ok")}</td>
+        </tr>`).join("")}</tbody>
+    </table></div>`;
+
+  host.querySelectorAll("[data-on]").forEach(b => b.addEventListener("change", () => {
+    BI_ITEMS[Number(b.dataset.on)].on = b.checked; biPaint();
+  }));
+  host.querySelectorAll("[data-tab]").forEach(s => s.addEventListener("change", () => {
+    const it = BI_ITEMS[Number(s.dataset.tab)];
+    it.tab = s.value;
+    if(it.tab !== "oth") it.city = "";
+  }));
+  $("bi-all").addEventListener("click", () => { BI_ITEMS.forEach(i => i.on = true); biPaint(); });
+  $("bi-none").addEventListener("click", () => { BI_ITEMS.forEach(i => i.on = false); biPaint(); });
+  $("bi-go").addEventListener("click", biSave);
+}
+
+async function biSave(){
+  const pick = BI_ITEMS.filter(i => i.on);
+  if(!pick.length) return;
+  $("bi-go").disabled = true;
+  try{
+    const res = await api("/api/import", { method: "POST", body: JSON.stringify({ companies: pick.map(it => ({
+      n: it.company, tab: it.tab, city: it.tab === "oth" ? it.city : "",
+      section: it.section || undefined, hr: it.hr, em: it.em, wa: it.wa, li: it.li, land: it.land || "",
+      job_url: it.job_url, job_title: it.role, note: it.note, stage: it.stage || "none", source: "import",
+    })) }) });
+    const same = pick.length - res.companies_added - (res.skipped || 0);
+    $("bi-status").textContent = `Imported ${res.companies_added} new ${res.companies_added === 1 ? "company" : "companies"}` +
+      (same > 0 ? `, ${same} already existed and were left as they were` : "") +
+      (res.skipped ? `, ${res.skipped} skipped` : "") + ". They get graded on the next scrape run.";
+    toast(`Imported ${res.companies_added}`);
+    BI_ITEMS = [];
+    $("bi-preview").innerHTML = "";
+    $("bi-text").value = "";
+    await loadAll(); renderNav();
+  }catch(e){
+    $("bi-status").textContent = "Import failed: " + e.message;
+    $("bi-go").disabled = false;
+  }
 }
 
 /* ------------------------------------------------------------- profile --- */

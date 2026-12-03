@@ -1,7 +1,50 @@
 # Import file formats
 
-The **Import** button in the dashboard accepts **CSV** or **JSON**.
-Download [sample-import.csv](sample-import.csv) for a working example.
+**Import & export → Bulk import** in the dashboard takes **CSV, Excel (.xlsx/.xls),
+PDF, JSON, or text pasted into the box**. Download
+[sample-leads.csv](sample-leads.csv) for a working example (it opens in Excel too).
+
+## Bulk import (any lead list)
+
+Every row is shown in a preview table before anything is saved. You can untick
+rows and change the city there. Companies already in the pipeline are flagged
+and unticked.
+
+* **CSV / Excel / a pasted table** are read in the browser, exactly. Column
+  names are forgiving, so `Company`, `Company Name` and `name` all work. The
+  first sheet of a workbook is used.
+
+  | Field | Header names it recognises |
+  |---|---|
+  | company (required) | Company, Company Name, Name, Organisation, Employer |
+  | city | City, Location, Place, Region, Office, tab |
+  | HR email | HR Email, Careers Email, Recruiter Email, hr |
+  | email | Email, Email ID, Mail, Contact Email, em |
+  | WhatsApp | WhatsApp, Phone, Mobile, Contact Number, wa |
+  | LinkedIn | LinkedIn, LinkedIn URL, li |
+  | role | Role, Job Title, Position, Title, Opening, Designation |
+  | job link | Job Link, Apply Link, Job URL, Link, URL |
+  | website, notes | Website, Domain · Notes, Remarks, Description |
+  | stage | Stage, Status |
+
+  A cell can hold several emails or numbers separated by `,` `;` or `/`. Any
+  email that looks like a hiring inbox (careers@, hr@, jobs@, talent@ …) is
+  filed as an HR email, whichever column it was in. 10-digit Indian mobiles get
+  `91` added. Columns it does not recognise are listed and ignored.
+* **PDF or free text** (a list from an AI chat, notes, a forwarded message) is
+  read by the AI. It copies emails and numbers exactly, and drops any it cannot
+  find in the source. A PDF can be up to about 7 MB, which is a few hundred rows.
+* **City**: Bangalore, Pune, Lucknow, Noida and Remote map to their tabs.
+  Delhi, Gurgaon, Ghaziabad and Faridabad go to Noida / NCR. Any other named
+  city goes to **Other**, with the name kept. A row with no city uses the
+  "City when not given" picker.
+* **After import**: the next scrape run grades the imported leads
+  (`grade_imports.py`) with the same scoring the scraper uses. Auto-apply then
+  emails the grade A/B ones that have an HR email and a job title naming your
+  stack. With no job description, a strong row tops out at B. A row with no job
+  title cannot show a stack match, so it stays at C/D and is not auto-emailed.
+
+The strict format below still works through the same box.
 
 Nothing is ever overwritten by an import — existing companies are left as they
 are, and only new ones get added. Progress (stage/notes) merges newest-wins.

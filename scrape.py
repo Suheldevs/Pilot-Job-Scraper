@@ -87,7 +87,7 @@ def main() -> int:
 
     proc = subprocess.Popen(
         [sys.executable, "-u", str(HERE / "push.py"),
-         "--min-grade", "C", "--prune-days", "10", "--max-probes", "25"],
+         "--min-grade", "B", "--require-contact", "--prune-days", "10", "--max-probes", "25"],
         cwd=str(HERE), env=env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
     )
@@ -116,6 +116,7 @@ def main() -> int:
     if rc != 0:
         step("notify", str(HERE / "notify.py"), "error", f"Scrape run failed (exit {rc})",
              "push.py stopped early - see scrape.log on the PC.")
+    step("grade imports", str(HERE / "grade_imports.py"))   # bulk-imported leads, so auto-apply can send A/B
     step("website emails", str(HERE / "enrich_contacts.py"))
     step("credits", str(HERE / "credits.py"))        # balances for the dashboard's Credits tab
     # Auto-apply no longer runs here: cron runs it at 11:00 and 18:00 IST with

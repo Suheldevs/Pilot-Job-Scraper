@@ -1,0 +1,7 @@
+Company,City,Role,HR Email,Email,WhatsApp,LinkedIn,Job Link,Website,Notes
+Example Labs Pvt Ltd,Noida,React Developer,careers@example-labs.com,hello@example-labs.com,919876543210,example-labs,https://example-labs.com/careers/react-developer,example-labs.com,"Product startup, MERN stack, 2-4 years"
+Sample Tech Solutions,Bangalore,Full Stack Developer,hr@sampletech.example,,,sample-tech,,sampletech.example,Series A SaaS
+Demo Softworks,Pune,Node.js Developer,,info@demosoft.example,918765432109,,,,No HR email yet - WhatsApp only
+Placeholder Digital,Gurgaon,MERN Stack Developer,jobs@placeholder.example,,,,,,Gurgaon maps to the Noida / NCR tab
+Test Innovations,Hyderabad,React Native Developer,talent@testinnov.example,,,,,,A city outside the five tabs lands in Other
+Remote First Co,Remote,Frontend Engineer (React),careers@remotefirst.example,,,,,,
