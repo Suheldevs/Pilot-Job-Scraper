@@ -24,3 +24,4 @@ resume.pdf
 .firecrawl-state.tmp
 .vapid.json
 migrations/015-directory-seed.sql
+.auto_apply.lock

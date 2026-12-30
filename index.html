@@ -1047,8 +1047,69 @@ async function api(path, options = {}){
   return res.status === 204 ? null : res.json();
 }
 
+/* Hand-written emails, one per company, under the settings key `custom_emails`:
+   { "<company id>": { subject, body, send_at: epoch ms | null } }. The sender
+   (auto_apply.py) reads them; see custom_email.py for the rules. */
+let CUSTOM = {};
+const CUSTOM_LATE_MS = 3 * 3600 * 1000;       // keep in step with LATE_LIMIT_MS there
+
+/** Short status of a company's custom email for its card, or "" when it has none. */
+function customLabel(c){
+  const e = CUSTOM[c.id];
+  if(!e || !["none","scheduled"].includes(c.stage)) return "";
+  if(!e.send_at) return "✎ custom email";
+  const t = new Date(e.send_at).toLocaleString([], { day:"numeric", month:"short", hour:"2-digit", minute:"2-digit" });
+  return Date.now() - e.send_at > CUSTOM_LATE_MS ? "⚠ not sent, was due " + t : "⏱ email set for " + t;
+}
+
+/** Save (or, with null, remove) one entry on top of the latest saved copy, so an
+ *  edit made on another device is not overwritten. */
+async function saveCustom(id, entry){
+  const r = await api("/api/settings/custom_emails");
+  const all = r && r.value ? JSON.parse(r.value) : {};
+  if(entry) all[id] = entry; else delete all[id];
+  await api("/api/settings/custom_emails", { method: "PUT", body: JSON.stringify({ value: JSON.stringify(all) }) });
+  CUSTOM = all;
+}
+
+function customEditor(c){
+  const e = CUSTOM[c.id] || {};
+  const to = [...(c.hr || []), ...(c.em || [])][0] || "";
+  const local = (ms) => { const d = new Date(ms); return new Date(ms - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
+  const box = document.createElement("div");
+  box.className = "mt3";
+  box.innerHTML = `
+    <div class="field mb3"><label class="lb">To</label><div>${esc(to)}</div></div>
+    <div class="field mb3"><label class="lb">Subject<input class="f ce-s" maxlength="200"></label></div>
+    <div class="field mb3"><label class="lb">Email<textarea class="f ce-b" rows="11"></textarea></label>
+      <div class="hint mt2">Sent exactly as written, with your resume attached. No signature is added.</div></div>
+    <div class="field mb3"><label class="lb">Send at<input class="f ce-t" type="datetime-local"></label>
+      <div class="hint mt2">Leave empty to use this text whenever auto-apply next emails this company.
+        Auto-apply must be on. If it can't send within 3 hours of this time, it won't send.</div></div>
+    <div class="row"><button type="button" class="btn primary ce-save">Save email</button>
+      ${CUSTOM[c.id] ? `<button type="button" class="btn ghost ce-del">Remove</button>` : ""}</div>`;
+  const q = (s) => box.querySelector(s);
+  q(".ce-s").value = e.subject || fill(TPLS.email.subject || SUBJECT, c.n);
+  q(".ce-b").value = e.body || fill(TPLS.email.body, c.n);
+  if(e.send_at) q(".ce-t").value = local(e.send_at);
+  const run = async (btn, entry, done) => {
+    btn.disabled = true;
+    try{ await saveCustom(c.id, entry); render(); toast(done); }
+    catch(err){ btn.disabled = false; toast("Couldn't save: " + err.message); }
+  };
+  q(".ce-save").addEventListener("click", (ev) => {
+    const subject = q(".ce-s").value.trim(), body = q(".ce-b").value.trim();
+    const at = q(".ce-t").value ? new Date(q(".ce-t").value).getTime() : null;
+    if(!subject || !body){ toast("Add a subject and an email first"); return; }
+    if(at && at < Date.now()){ toast("Pick a time in the future"); return; }
+    run(ev.currentTarget, { subject, body, send_at: at }, at ? "Email scheduled for " + c.n : "Custom email saved for " + c.n);
+  });
+  q(".ce-del")?.addEventListener("click", (ev) => run(ev.currentTarget, null, "Custom email removed"));
+  return box;
+}
+
 async function loadAll(){
-  const [companies, stats, tpls, profiles] = await Promise.all([
+  const [companies, stats, tpls, profiles, custom] = await Promise.all([
     api("/api/companies"),
     api("/api/analytics"),
     // Templates are non-critical: if that endpoint is unavailable the
@@ -1059,7 +1120,9 @@ async function loadAll(){
     // rows already carry the identity fields, which is why this is one request
     // and not a list plus a fetch of the active one.
     api("/api/profiles").catch(() => null),
+    api("/api/settings/custom_emails").catch(() => null),
   ]);
+  try{ CUSTOM = (custom && custom.value && JSON.parse(custom.value)) || {}; }catch{ CUSTOM = {}; }
   COMPANIES = companies;
   STATS = stats;
   if(tpls){
@@ -1694,7 +1757,8 @@ function companyCard(c){
     `<span class="co-main"><span class="co-nm">${esc(c.n)}</span>` +
     `<span class="co-sub">${esc(cityName(c))} · ${esc(STAGE_LABEL[c.stage] || "")}` +
     `${SORT === "added" && c.created_at ? " · added " + esc(ago(c.created_at)) : ""}` +
-    `${needsFollowUp(c) ? " · ↻ follow up" : ""}</span></span>` +
+    `${needsFollowUp(c) ? " · ↻ follow up" : ""}` +
+    `${customLabel(c) ? " · " + esc(customLabel(c)) : ""}</span></span>` +
     (reach.length ? `<span class="co-reach">${reach.map(r => `<i>${esc(r)}</i>`).join("")}</span>` : "") +
     (c.grade ? `<span class="co-g" data-g="${esc(c.grade)}">${esc(c.grade)}</span>` : "") +
     `<span class="co-chev" aria-hidden="true">›</span>`;
@@ -1805,6 +1869,19 @@ function companyCard(c){
     acts.append(ai);
   }
   inner.append(acts);
+
+  if(((c.hr || []).length || (c.em || []).length) && ["none","scheduled"].includes(c.stage)){
+    const ce = document.createElement("button");
+    ce.className = "btn sm ghost";
+    ce.textContent = CUSTOM[c.id] ? "⏱ Edit custom email" : "⏱ Custom email & time";
+    let box = null;
+    ce.addEventListener("click", () => {
+      if(box){ box.remove(); box = null; return; }
+      box = customEditor(c);
+      acts.after(box);
+    });
+    acts.append(ce);
+  }
 
   const sbar = document.createElement("div");
   sbar.className = "stagebar";

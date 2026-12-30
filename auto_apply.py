@@ -8,6 +8,7 @@ size (dashboard: Data -> Auto-apply). Or by hand:
     python auto_apply.py --batch morning   # what the 11:00 cron runs
     python auto_apply.py              # a real run, as configured in the dashboard
     python auto_apply.py --dry-run    # print what it would do; sends and writes nothing
+    python auto_apply.py --custom     # every 5 min from cron: only custom emails whose send time has come
     python auto_apply.py --preview    # dry run ignoring on/off, window and test mode
 
 All behaviour is set in the dashboard (Data -> Auto-apply), stored under the
@@ -67,6 +68,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import quote
 
+import custom_email
 import mx
 from pilot_client import Dashboard, load_creds
 
@@ -180,7 +182,10 @@ def is_excluded(company: str, addr: str, excluded: list) -> str:
             continue
         if ex_tokens <= name_tokens:          # every meaningful word of the exclusion is in the name
             return ex
-        if dom_label and any(t in dom_label for t in ex_tokens if len(t) >= 4):
+        # Every long word must be in the domain. With any() the "code" of "Code Crafter"
+        # excluded codexorr.com, neogencode.com and every other code-something company.
+        long_tokens = [t for t in ex_tokens if len(t) >= 4]
+        if dom_label and long_tokens and all(t in dom_label for t in long_tokens):
             return ex
     return ""
 
@@ -331,6 +336,22 @@ def restore_from_dashboard(dash: Dashboard, state: dict) -> str:
     return ""
 
 
+def take_lock(wait: bool):
+    """One sender at a time: a 5-minute --custom run must not overlap itself or a batch.
+    Returns the open lock file (keep a reference), or None when another run holds it."""
+    try:
+        import fcntl
+    except ImportError:                       # Windows: Task Scheduler already refuses a second instance
+        return True
+    fh = open(HERE / ".auto_apply.lock", "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except BlockingIOError:
+        fh.close()
+        return None
+    return fh
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--dry-run", action="store_true", help="print what would happen; send and write nothing")
@@ -338,12 +359,29 @@ def main() -> int:
                     help="dry run that ignores the on/off switch, send window and test mode — shows the real queue")
     ap.add_argument("--batch", choices=["morning", "evening"],
                     help="a scheduled run: send this batch's share and ignore the send-window hours")
+    ap.add_argument("--custom", action="store_true",
+                    help="send only custom emails whose send time has come (run every 5 minutes)")
     args = ap.parse_args()
+    if args.custom and args.batch:
+        ap.error("--custom and --batch are separate runs")
     if args.preview:
         args.dry_run = True
 
+    # Held until the process exits. The dry run a real run asks of itself takes no lock.
+    lock = True if args.dry_run else take_lock(wait=not args.custom)
+    if lock is None:
+        log("another auto-apply run is still sending; the next --custom run will pick this up")
+        return 0
+
     creds = load_creds()
     dash = Dashboard.from_creds(creds)
+    custom = custom_email.clean(dash.setting("custom_emails"))
+
+    def mail_timing(key):
+        return custom_email.timing(custom.get(key), int(time.time() * 1000))
+
+    if args.custom and not any(mail_timing(k) == "due" for k in custom):
+        return 0                              # the usual case, every 5 minutes: nothing to do
     cfg = load_cfg(dash)
     state = load_state()
     now = dt.datetime.now()
@@ -417,6 +455,10 @@ def main() -> int:
         directory = []
         errors.append(f"could not read the Directory ({e}); scheduled Directory companies skipped")
     dir_by_key = {"dir:" + d["id"]: d for d in directory}
+    if args.custom and not any(mail_timing(k) == "due" and k not in state["sent"]
+                               and by_id.get(k, {}).get("stage", "none") in ("none", "scheduled")
+                               for k in custom if k in by_id):
+        return 0                              # due ones are already sent, or you moved them on
     test = bool(cfg["test_mode"])
     mailer = Mailer(gmail, gpw, args.dry_run)
 
@@ -443,7 +485,7 @@ def main() -> int:
                 errors.append(f"could not repair status for {sent.get('company')}: {e}")
 
     # ---- replies & bounces ----------------------------------------------------
-    if not test and not args.preview:
+    if not test and not args.preview and not args.custom:
         found, err = check_replies(gmail, gpw, state)
         if err:
             errors.append(err)
@@ -486,6 +528,8 @@ def main() -> int:
     # Every run tries for the whole target: the morning run sends as much as it can
     # find, and the evening run only tops up what is still missing.
     limit = min(used + remaining, HARD_DAILY_CAP)
+    if args.custom:
+        limit = HARD_DAILY_CAP                # you picked these and their time; only the hard cap applies
     if test:
         # Test mode records nothing as sent, so the same leads come round again
         # every run — a few samples in your inbox is the point, not a full day's quota.
@@ -493,7 +537,9 @@ def main() -> int:
     days = cfg.get("days")
     if days is None:                          # settings saved before weekday picking existed
         days = [0, 1, 2, 3, 4, 5] if cfg.get("skip_sunday", True) else list(range(7))
-    if args.batch:
+    if args.custom:
+        in_window = True                      # you chose the exact time
+    elif args.batch:
         in_window = now.weekday() in days    # cron already chose the hour
     else:
         in_window = int(cfg["window_start"]) <= now.hour < int(cfg["window_end"]) and now.weekday() in days
@@ -511,7 +557,8 @@ def main() -> int:
     # in the dashboard during the wait cancels the batch.
     if not args.dry_run:
         out = subprocess.run([sys.executable, "-u", str(Path(__file__).resolve()), "--dry-run"]
-                             + (["--batch", args.batch] if args.batch else []),
+                             + (["--batch", args.batch] if args.batch else [])
+                             + (["--custom"] if args.custom else []),
                              capture_output=True, text=True, cwd=str(HERE)).stdout
         planned = [ln.strip() for ln in out.splitlines()
                    if ln.startswith(("  applied -> ", "  follow-up -> "))]
@@ -524,6 +571,8 @@ def main() -> int:
             log(f"heads-up sent for {len(lines)} email(s); waiting {HEADS_UP_SECONDS}s")
             time.sleep(HEADS_UP_SECONDS)
             cfg = load_cfg(dash)
+            # A custom email edited or cancelled during the wait must not go out as it was.
+            custom = custom_email.clean(dash.setting("custom_emails"))
             if not cfg["enabled"]:
                 report("cancelled — auto-apply was switched off during the heads-up wait")
                 dash.notify("applied", "Auto-apply cancelled", "Switched off during the 2-minute wait; nothing sent.", "/")
@@ -577,8 +626,12 @@ def main() -> int:
         """Email one application and mark it. `lead` is a Pipeline company,
         `entry` a Directory one. False means stop: Gmail refused the login."""
         nonlocal sent_now
-        subject = fill(cfg["subject"], me, name, job)
-        body = fill(cfg["body"], me, name, job, proof=cfg.get("proof", "")) + "\n\n" + signature(me)
+        own = custom.get(key)
+        if own:                               # hand-written: sent exactly as saved
+            subject, body = own["subject"], own["body"]
+        else:
+            subject = fill(cfg["subject"], me, name, job)
+            body = fill(cfg["body"], me, name, job, proof=cfg.get("proof", "")) + "\n\n" + signature(me)
         if test:
             body = f"[TEST — would go to {to}]\n\n" + body
         dest = gmail if test else to
@@ -606,7 +659,7 @@ def main() -> int:
                                   "msg_id": msg_id, "at": at}
             src = lead or {}
             log_remote("add", {"company_id": key, "company": name, "to_addr": to, "subject": subject,
-                               "subject_tpl": cfg["subject"], "msg_id": msg_id, "job": job,
+                               "subject_tpl": "(custom)" if own else cfg["subject"], "msg_id": msg_id, "job": job,
                                "tab": src.get("tab", "") or (entry or {}).get("region", ""),
                                "grade": src.get("grade", ""),
                                "platform": src.get("platform", "") or ("directory" if entry else ""),
@@ -650,12 +703,15 @@ def main() -> int:
     # there is one, otherwise the first generic address.
     scheduled = []
     for c in companies:
-        if c.get("stage") == "scheduled":
+        when = mail_timing(c["id"])
+        # A due send time queues the lead by itself; a --custom run takes nothing else.
+        if (when == "due" and c.get("stage") in ("none", "scheduled")) or \
+                (c.get("stage") == "scheduled" and not args.custom):
             to = ((c.get("hr") or []) + (c.get("em") or []) or [""])[0].strip()
             scheduled.append((c.get("stage_at") or 0, c["id"], c["n"], to,
                               ((c.get("job") or {}).get("t") or "").strip(), c, None))
     for d in directory:
-        if d.get("status") == "scheduled":
+        if d.get("status") == "scheduled" and not args.custom:
             ems = sorted(d.get("emails") or [], key=lambda e: e.get("t") != "hr")
             scheduled.append((d.get("status_at") or 0, "dir:" + d["id"], d["name"],
                               (ems[0]["e"] if ems else "").strip(), clean_job(d.get("job_title")), None, d))
@@ -668,6 +724,8 @@ def main() -> int:
                else "already emailed" if already_sent(key, name, to)
                else "you already contacted it" if contacted_already(name, to)
                else "excluded company" if is_excluded(name, to, excluded)
+               else "waiting for its send time" if mail_timing(key) == "waiting"
+               else "missed its send time" if mail_timing(key) == "missed"
                else "no mail server" if not mx.has_mx(domain_of(to))
                else "")
         if why:
@@ -680,7 +738,7 @@ def main() -> int:
 
     # ---- follow-ups -----------------------------------------------------------
     followups = 0
-    if cfg["followup_enabled"]:
+    if cfg["followup_enabled"] and not args.custom:
         due_after = dt.timedelta(days=int(cfg["followup_days"]))
         for cid, s in list(state["sent"].items()):
             if used + sent_now >= limit:
@@ -736,8 +794,9 @@ def main() -> int:
 
     # Newest job first: a reply is far likelier within a day or two of posting,
     # and an old opening is often already filled. Score breaks ties.
+    # A lead with its own send time belongs to the --custom run, never to this queue.
     queue = sorted((c for c in companies
-                    if c.get("grade") in grades and c.get("stage") == "none" and c.get("hr")),
+                    if not args.custom and mail_timing(c["id"]) == "untimed" and c.get("grade") in grades and c.get("stage") == "none" and c.get("hr")),
                    key=lambda c: (c.get("grade") == "C",      # A and B first, C only to fill the target
                                   -(c.get("posted_at") or c.get("created_at") or 0), -(c.get("score") or 0)))
     for c in queue:
@@ -781,7 +840,7 @@ def main() -> int:
     # first — a verified HR/careers inbox, then any verified one, then the rest.
     # Generic addresses (info@, contact@) are allowed; the safety checks are not relaxed.
     dir_sent = 0
-    if cfg.get("directory_fill", True) and used + sent_now < limit:
+    if cfg.get("directory_fill", True) and not args.custom and used + sent_now < limit:
         # Only a hiring inbox. The Directory also holds sales@, marketing@, support@,
         # info@ and personal gmail addresses; a "Full Stack AI Engineer" pitch to
         # those is spam that burns the sending account's reputation.
@@ -825,7 +884,7 @@ def main() -> int:
     sched = (f"scheduled: {sched_sent} sent of {len(scheduled)}"
              + (" (skipped " + ", ".join(f"{v} {k}" for k, v in sched_skipped.items()) + ")" if sched_skipped else "")
              + "; ") if scheduled else ""
-    text = (f"{mode}{' ' + args.batch + ' batch' if args.batch else ''}: {sched}sent {sent_now} "
+    text = (f"{mode}{' ' + args.batch + ' batch' if args.batch else ' custom emails' if args.custom else ''}: {sched}sent {sent_now} "
             f"({used + sent_now} auto + {manual_today} manual / {target} target today"
             f"{'; ' + str(dir_sent) + ' from Directory' if dir_sent else ''}), "
             f"{waiting} grade-{cfg['grades']} leads still waiting" + (f", skipped {skips}" if skips else ""))
